@@ -31,6 +31,10 @@ not your ComfyUI one. It does not need torch.
 - **ckpt / pt / pth / bin / pkl:** lists what the pickle would import, against a short allow-list.
   Nothing is unpickled.
 
+- **gguf:** metadata and tensor layout, chat templates and system prompts searched for template
+  escapes, download/run commands, web addresses and steering wording, and programs stuck on the
+  end of the file. It is pattern matching, so cleverly worded instructions can get past it, and
+  Modelfiles, tokenizer configs and scripts beside the model are not read.
 - **onnx:** external data paths that leave the model's folder, missing data files, custom
   operators, and pickle or zip files in disguise. No extra packages needed.
 
