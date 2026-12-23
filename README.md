@@ -1,5 +1,7 @@
 # Dragon-Safety-Parser
 
+[![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/E1E01W3X6E)
+
 Point it at folders of models. It reads their structure **without loading them**,
 shows progress and a summary, and can quarantine anything nasty.
 
