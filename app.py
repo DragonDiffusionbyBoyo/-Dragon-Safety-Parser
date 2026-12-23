@@ -51,7 +51,7 @@ def scan(folder_text, show_ok, progress=gr.Progress()):
     folders = [f.strip().strip('"') for f in folder_text.splitlines() if f.strip()]
     if not folders:
         raise gr.Error("Add at least one folder.")
-    progress(0, desc="Finding model files")
+    progress(0, desc="Finding model files, scripts and configs")
     try:
         files = sc.find_models(folders)
     except ValueError as exc:
@@ -74,7 +74,9 @@ def do_quarantine(results, folder, include_review, confirmed):
     if not folder.strip():
         return "Give a quarantine folder.", results
     wanted = {sc.DANGER} | ({sc.REVIEW} if include_review else set())
-    chosen = [r for r in results if r.status in wanted and Path(r.path).exists()]
+    # Moving a repo's scripts or configs on a mere REVIEW would break it.
+    chosen = [r for r in results if r.status in wanted and Path(r.path).exists()
+              and not (r.status == sc.REVIEW and r.kind in ("script", "config"))]
     if not chosen:
         return "Nothing to quarantine.", results
     log = sc.quarantine(chosen, folder.strip().strip('"'))

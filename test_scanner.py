@@ -110,6 +110,22 @@ def main():
                       ("short", {"cut": 8}), ("newtype", {"dtype": 999})):
             (d / f"{n}.gguf").write_bytes(gguf_bytes(**kw))
         (d / "cutmeta.gguf").write_bytes(gguf_bytes()[:40])
+        def st_meta(meta):
+            h = json.dumps({"__metadata__": meta}).encode()
+            return struct.pack("<Q", len(h)) + h
+        (d / "hydra.safetensors").write_bytes(st_meta({"config": json.dumps({"_target_": "os.system"})}))
+        (d / "target.safetensors").write_bytes(st_meta({"c": json.dumps({"a": [{"_target_": "my.Thing"}]})}))
+        (d / "layer.safetensors").write_bytes(st_meta({"c": json.dumps({"_target_": "torch.nn.Linear"})}))
+        (d / "thumb.safetensors").write_bytes(st_meta({"modelspec.thumbnail": "data:image/png;base64," + "A" * 400}))
+        repo = d / "repo"
+        repo.mkdir()
+        (repo / "config.json").write_text(json.dumps({"auto_map": {"AutoModel": "modeling_x.X"}}))
+        (repo / "modeling_x.py").write_text("m = load('x', trust_remote_code=True)\n")
+        (repo / "nasty.py").write_text("import base64\nexec(base64.b64decode(b'cHJpbnQoMSk='))\n")
+        sub = d / "plainrepo"
+        sub.mkdir()
+        (sub / "tokenizer_config.json").write_text('{"a": 1}')
+        (sub / "lonely.py").write_text("print(1)\n")
         (d / "disguised.safetensors").write_bytes(pickle.dumps({"a": 1}))
         plain = collections.OrderedDict(a=1)
         (d / "plain.pt").write_bytes(pickle.dumps(plain, protocol=2))
@@ -137,7 +153,11 @@ def main():
         results = {Path(r.path).name: r for r in map(sc.scan_file, sc.find_models([str(d)]))}
         for n, r in results.items():
             print(f"{r.status:9} {n:24} {'; '.join(r.reasons)}")
-        expect = {"good.gguf": "OK", "bare.gguf": "OK", "escape.gguf": "DANGER",
+        assert "lonely.py" not in results
+        expect = {"hydra.safetensors": "DANGER", "target.safetensors": "REVIEW",
+                  "layer.safetensors": "OK", "thumb.safetensors": "OK", "config.json": "REVIEW",
+                  "modeling_x.py": "REVIEW", "nasty.py": "DANGER", "tokenizer_config.json": "OK",
+                  "good.gguf": "OK", "bare.gguf": "OK", "escape.gguf": "DANGER",
                   "hexed.gguf": "DANGER", "fetch.gguf": "DANGER", "url.gguf": "REVIEW",
                   "virus.gguf": "DANGER", "junk.gguf": "REVIEW", "short.gguf": "REVIEW",
                   "newtype.gguf": "UNCHECKED", "cutmeta.gguf": "REVIEW",

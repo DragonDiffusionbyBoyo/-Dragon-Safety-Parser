@@ -124,6 +124,8 @@ def check_safetensors(path: Path, res: Result) -> None:
         isinstance(meta, dict) and all(isinstance(v, str) for v in meta.values())
     ):
         res.flag(REVIEW, "Metadata is not a simple text-to-text table")
+    if meta is not None:
+        check_targets(meta, "Metadata", res)
 
     spans = []
     for name, info in header.items():
@@ -682,6 +684,80 @@ def check_gguf(path: Path, res: Result) -> None:
             res.flag(REVIEW, f"Damaged or not a valid GGUF ({exc})")
 
 
+# ------------------------------------------------ Hydra targets and sidecar files
+
+SIDECAR_EXTS = {".py", ".json"}
+MAX_SIDECAR = 5 * 1024 * 1024
+# Plain layer classes. Every other Hydra target gets a human look.
+PLAIN_TARGETS = ("torch.nn.",)
+
+
+def _hydra_targets(value, found: list, depth: int = 0) -> None:
+    """Collect every `_target_`, including inside JSON tucked into a text field."""
+    if depth > 8:
+        found.append("(nested too deeply to read)")
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            if key == "_target_":
+                found.append(str(item))
+            _hydra_targets(item, found, depth + 1)
+    elif isinstance(value, list):
+        for item in value:
+            _hydra_targets(item, found, depth + 1)
+    elif isinstance(value, str) and "_target_" in value:
+        try:
+            _hydra_targets(json.loads(value), found, depth + 1)
+        except (ValueError, RecursionError):
+            found.append("(in text that is not JSON)")
+
+
+def check_targets(value, where: str, res: Result) -> None:
+    found: list[str] = []
+    _hydra_targets(value, found)
+    for target in sorted(set(found)):
+        parts = target.split(".")
+        if parts[0] in BAD_MODULES | {"builtins", "__builtin__"} or parts[-1] in BAD_BUILTINS | {"system", "popen"}:
+            res.flag(DANGER, f"{where} tells the loader to call {target[:100]!r}")
+        elif not target.startswith(PLAIN_TARGETS):
+            res.flag(REVIEW, f"{where} has a Hydra _target_: {target[:100]!r}")
+
+
+def check_sidecar(path: Path) -> Result:
+    """Scripts and configs beside a model."""
+    res = Result(path=str(path), kind="script" if path.suffix.lower() == ".py" else "config")
+    try:
+        res.size = path.stat().st_size
+        if res.size > MAX_SIDECAR:
+            if res.kind == "config":
+                res.flag(UNCHECKED, "Config too large to read")
+                return res
+            res.flag(REVIEW, "Script too large to read")
+            return res
+        text = path.read_text(encoding="utf-8-sig", errors="replace")
+        if res.kind == "config":
+            try:
+                data = json.loads(text)
+            except (ValueError, RecursionError):
+                res.flag(UNCHECKED, "Not readable as JSON")
+                return res
+            if isinstance(data, dict) and data.get("auto_map"):
+                res.flag(REVIEW, f"auto_map asks the loader to run custom code: {json.dumps(data['auto_map'])[:120]}")
+            check_targets(data, "Config", res)
+            return res
+        res.flag(REVIEW, "Python script beside a model: read it before running anything")
+        if re.search(r"trust_remote_code[\"']?\s*[=:]\s*True", text):
+            res.flag(REVIEW, "Turns on trust_remote_code")
+        runs = re.search(r"(?<![\w.])(?:eval|exec)\s*\(|\bos\.system\b|\bsubprocess\b", text)
+        hides = re.search(r"\bb(?:64|85|32)decode\b|\bmarshal\.loads\b|(?:\\x[0-9a-fA-F]{2}){20,}", text)
+        if runs and hides:
+            res.flag(DANGER, "Script both decodes hidden content and runs code or commands")
+        elif runs:
+            res.flag(REVIEW, "Script can run code or commands")
+    except OSError as exc:
+        res.flag(REVIEW, f"Could not read file ({type(exc).__name__}: {exc})")
+    return res
+
+
 # ------------------------------------------------------------------- dispatch
 
 def scan_file(path: Path) -> Result:
@@ -697,12 +773,19 @@ def scan_file(path: Path) -> Result:
             check_onnx(path, res)
         elif ext == ".gguf":
             check_gguf(path, res)
+        elif ext in SIDECAR_EXTS:
+            return check_sidecar(path)
         else:
             res.kind = ext.lstrip(".")
             res.flag(UNCHECKED, "This format is not checked")
     except Exception as exc:
         res.flag(REVIEW, f"Could not read file ({type(exc).__name__}: {exc})")
     return res
+
+
+def _is_config(name: str) -> bool:
+    n = name.lower()
+    return n in {"config.json", "model_index.json"} or n.endswith("_config.json")
 
 
 def find_models(folders: list[str]) -> list[Path]:
@@ -713,9 +796,13 @@ def find_models(folders: list[str]) -> list[Path]:
             raise ValueError(f"Not a folder: {folder}")
         for current, dirs, names in os.walk(root):
             dirs[:] = [d for d in dirs if d != QUARANTINE_DIR]
+            lower = {n.lower() for n in names}
+            model_folder = bool(lower & {"config.json", "model_index.json"}) or any(
+                Path(n).suffix in MODEL_EXTS for n in lower)
             for name in names:
                 p = Path(current) / name
-                if p.suffix.lower() in MODEL_EXTS:
+                if (p.suffix.lower() in MODEL_EXTS or _is_config(name)
+                        or (model_folder and p.suffix.lower() == ".py")):
                     key = os.path.normcase(os.path.abspath(p))
                     if key not in seen:
                         seen.add(key)
