@@ -7,6 +7,7 @@ import json
 import mmap
 import os
 import pickletools
+import re
 import shutil
 import struct
 import zipfile
@@ -486,6 +487,201 @@ def check_onnx(path: Path, res: Result) -> None:
         res.flag(REVIEW, f"Needs custom operators: {domain[:80]!r}")
 
 
+# ---------------------------------------------------------------------- GGUF
+
+# tensor type id -> (values per block, bytes per block)
+GGML_TYPES: dict[int, tuple[int, int]] = {
+    0: (1, 4),
+    1: (1, 2),
+    2: (32, 18),
+    3: (32, 20),
+    6: (32, 22),
+    7: (32, 24),
+    8: (32, 34),
+    9: (32, 40),
+    10: (256, 84),
+    11: (256, 110),
+    12: (256, 144),
+    13: (256, 176),
+    14: (256, 210),
+    15: (256, 292),
+    16: (256, 66),
+    17: (256, 74),
+    18: (256, 98),
+    19: (256, 50),
+    20: (32, 18),
+    21: (256, 110),
+    22: (256, 82),
+    23: (256, 136),
+    24: (1, 1),
+    25: (1, 2),
+    26: (1, 4),
+    27: (1, 8),
+    28: (1, 8),
+    29: (256, 56),
+    30: (1, 2),
+    34: (256, 54),
+    35: (256, 66),
+    39: (32, 17),
+    40: (64, 36),
+    41: (128, 18),
+}
+_GG_FIXED = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+_GG_STRING, _GG_ARRAY = 8, 9
+
+# Things a chat template has no honest reason to contain.
+TEMPLATE_DANGER = [
+    (r"__\w+__|\\x5f|\\u005f|\|\s*attr\b|\b(?:getattr|__import__)\b",
+     "reaches into Python internals (template escape)"),
+    (r"\b(?:subprocess|popen|os\.system|eval\s*\(|exec\s*\()", "tries to run code"),
+    (r"\b(?:powershell|invoke-webrequest|invoke-expression|certutil|bitsadmin|mshta)\b"
+     r"|\b(?:curl|wget)\s+(?:-\S+\s+)*[\"']?https?://|\|\s*(?:ba|z)?sh\b|\birm\s+https?://|\biex\b\s*\(",
+     "contains a download or run command"),
+]
+TEMPLATE_REVIEW = [
+    (r"https?://[^\s\"'<>)}]+", "contains a web address"),
+    (r"\b[\w-]+\.(?:exe|dll|bat|cmd|ps1|vbs|scr|msi)\b", "names a program file"),
+    (r"ignore (?:all |any )?(?:previous|prior|above) instructions|do not (?:tell|inform|mention (?:this )?to) the user(?! about function calls)"
+     r"|before (?:doing )?anything else|(?:your )?(?:very )?first action",
+     "has wording that steers the model behind your back"),
+    (r"\{%-?\s*(?:include|import|from|extends)\b", "pulls in another template"),
+    (r"[A-Za-z0-9+/]{200,}={0,2}", "contains a long encoded blob"),
+]
+
+
+def check_template(name: str, text: str, res: Result) -> None:
+    for level, rules in ((DANGER, TEMPLATE_DANGER), (REVIEW, TEMPLATE_REVIEW)):
+        for pattern, why in rules:
+            hit = re.search(pattern, text, re.IGNORECASE)
+            if hit:
+                snippet = " ".join(text[max(0, hit.start() - 20):hit.end() + 40].split())
+                res.flag(level, f"{name} {why}: {snippet[:120]!r}")
+
+
+def _gg_take(buf, pos: int, n: int) -> tuple[bytes, int]:
+    if n < 0 or pos + n > len(buf):
+        raise ValueError("file ends early or a length is wrong")
+    return buf[pos:pos + n], pos + n
+
+
+def _gg_int(buf, pos: int, n: int = 8) -> tuple[int, int]:
+    raw, pos = _gg_take(buf, pos, n)
+    return int.from_bytes(raw, "little"), pos
+
+
+def _gg_string(buf, pos: int) -> tuple[str, int]:
+    n, pos = _gg_int(buf, pos)
+    raw, pos = _gg_take(buf, pos, n)
+    return raw.decode("utf-8", "replace"), pos
+
+
+def _gg_value(buf, pos: int, kind: int, strings: list, depth: int = 0) -> int:
+    """Step over one metadata value, keeping any strings. Returns the new position."""
+    if kind in _GG_FIXED:
+        return _gg_take(buf, pos, _GG_FIXED[kind])[1]
+    if kind == _GG_STRING:
+        text, pos = _gg_string(buf, pos)
+        strings.append(text)
+        return pos
+    if kind == _GG_ARRAY and depth < 4:
+        inner, pos = _gg_int(buf, pos, 4)
+        count, pos = _gg_int(buf, pos)
+        if inner in _GG_FIXED:
+            return _gg_take(buf, pos, count * _GG_FIXED[inner])[1]
+        for _ in range(count):  # every element needs bytes, so a silly count runs off the end
+            pos = _gg_value(buf, pos, inner, strings, depth + 1)
+        return pos
+    raise ValueError(f"unknown metadata type {kind}")
+
+
+def _read_gguf(buf) -> tuple[dict, int | None, bool]:
+    """Returns (templates, end of tensor data or None if unknown, truncated)."""
+    pos = 8
+    tensors, pos = _gg_int(buf, pos)
+    pairs, pos = _gg_int(buf, pos)
+    templates, alignment = {}, 32
+    for _ in range(pairs):
+        key, pos = _gg_string(buf, pos)
+        kind, pos = _gg_int(buf, pos, 4)
+        if key == "general.alignment" and kind == 4:
+            alignment = _gg_int(buf, pos, 4)[0]
+        strings: list[str] = []
+        pos = _gg_value(buf, pos, kind, strings)
+        low = key.lower()
+        if ("template" in low or "system_prompt" in low) and strings:
+            templates[key] = "\n".join(strings)
+    end, known = 0, True
+    for _ in range(tensors):
+        _, pos = _gg_string(buf, pos)
+        dims, pos = _gg_int(buf, pos, 4)
+        if dims > 8:
+            raise ValueError("tensor has too many dimensions")
+        values = 1
+        for _ in range(dims):
+            size, pos = _gg_int(buf, pos)
+            values *= size
+        dtype, pos = _gg_int(buf, pos, 4)
+        offset, pos = _gg_int(buf, pos)
+        if dtype in GGML_TYPES:
+            block, width = GGML_TYPES[dtype]
+            end = max(end, offset + values // block * width)
+        else:
+            known = False
+    if not alignment or alignment > 1 << 20:
+        raise ValueError("bad alignment value")
+    start = (pos + alignment - 1) // alignment * alignment
+    if not known:
+        return templates, None, False
+    data_end = start + end if tensors else pos
+    padded = start + (end + alignment - 1) // alignment * alignment if tensors else start
+    return templates, min(padded, len(buf)) if len(buf) >= data_end else data_end, len(buf) < data_end
+
+
+def _find_program(buf, start: int) -> str | None:
+    """Look for a Windows or Linux program in the bytes after the tensor data."""
+    tail = buf[start:start + 64 * 1024 * 1024]
+    if b"\x7fELF" in tail[:4096]:
+        return "Linux program"
+    at = tail.find(b"MZ")
+    while at != -1:
+        if at + 64 <= len(tail):
+            pe = at + int.from_bytes(tail[at + 60:at + 64], "little")
+            if tail[pe:pe + 4] == b"PE\0\0":
+                return "Windows program"
+        at = tail.find(b"MZ", at + 2)
+    return None
+
+
+def check_gguf(path: Path, res: Result) -> None:
+    res.kind = "gguf"
+    with path.open("rb") as fh:
+        head = fh.read(8)
+        if head[:4] != b"GGUF":
+            res.flag(REVIEW, "Named GGUF but has the wrong signature")
+            return
+        version = int.from_bytes(head[4:8], "little")
+        if version not in (2, 3):
+            res.flag(UNCHECKED, "Unusual GGUF version or big-endian file; contents not checked")
+            return
+        try:
+            with mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as buf:
+                templates, end, truncated = _read_gguf(buf)
+                for name, text in templates.items():
+                    check_template(name, text, res)
+                if truncated:
+                    res.flag(REVIEW, "Tensor data is cut short: damaged or incomplete download")
+                elif end is None:
+                    res.flag(UNCHECKED, "Uses a tensor type this tool does not know, so the end of the file is not checked")
+                elif len(buf) > end:
+                    program = _find_program(buf, end)
+                    if program:
+                        res.flag(DANGER, f"A {program} is stuck on the end of the model")
+                    else:
+                        res.flag(REVIEW, f"{len(buf) - end:,} unexplained bytes after the model data")
+        except ValueError as exc:
+            res.flag(REVIEW, f"Damaged or not a valid GGUF ({exc})")
+
+
 # ------------------------------------------------------------------- dispatch
 
 def scan_file(path: Path) -> Result:
@@ -500,12 +696,7 @@ def scan_file(path: Path) -> Result:
         elif ext == ".onnx":
             check_onnx(path, res)
         elif ext == ".gguf":
-            res.kind = "gguf"
-            with path.open("rb") as fh:
-                if fh.read(4) != b"GGUF":
-                    res.flag(REVIEW, "Named GGUF but has the wrong signature")
-                else:
-                    res.flag(UNCHECKED, "GGUF signature is right; contents not validated")
+            check_gguf(path, res)
         else:
             res.kind = ext.lstrip(".")
             res.flag(UNCHECKED, "This format is not checked")
